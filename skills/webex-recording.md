@@ -1,6 +1,6 @@
 ---
 name: webex-recording
-description: Find and extract Webex recordings. Discovery mode ("since 24h") lists new calls from both your own recordings and recordings shared with you by email; extraction pulls transcript, summary, chapters, and action items. Recordings you own need no browser; recordings shared with you need Chrome on --remote-debugging-port=9222.
+description: Find and extract Webex recordings. Discovery mode ("since 24h") lists new calls from both the Webex API and recordings mailed to you; extraction pulls transcript, summary, chapters, action items, plus the playback link and password. The API covers recordings you hosted AND most shared with you — only recordings forwarded by hand need Chrome on --remote-debugging-port=9222.
 user-invocable: true
 allowed-tools:
   - Read
@@ -32,10 +32,10 @@ Discovery mode finds recordings you haven't processed yet across both sources.
 
 | Dependency | Purpose | Required? |
 |-----------|---------|-----------|
-| Webex REST API token with `spark:recordings_read` + `meeting:recordings_read` | List recordings you own and download their transcripts directly. Any stored OAuth token works; this skill reads one from `~/projects/webex-agent/.webex_token.json`. | For owned recordings and for discovery mode |
-| [Chrome DevTools MCP server](https://github.com/anthropics/claude-code-chrome-devtools) | Browser automation to navigate Webex, enter passwords, and scrape content | Only for recordings **shared** with you |
-| Google Chrome | Runs with `--remote-debugging-port=9222` for CDP access | Only for recordings **shared** with you |
-| Email CLI or MCP tool that can search and read your mailbox | Find recordings other people hosted and shared. This skill uses a Microsoft Graph CLI; any equivalent works. | For shared recordings and for discovery mode |
+| Webex REST API token with `spark:recordings_read` + `meeting:recordings_read` | List recordings — **yours and most of those shared with you** — with playback link, password, and a direct transcript download. Any stored OAuth token works; this skill reads one from `~/projects/webex-agent/.webex_token.json`. | The primary path for almost everything, and for discovery mode |
+| [Chrome DevTools MCP server](https://github.com/anthropics/claude-code-chrome-devtools) | Browser automation to navigate Webex, enter passwords, and scrape content | Only for recordings **forwarded to you by hand** that the API can't see |
+| Google Chrome | Runs with `--remote-debugging-port=9222` for CDP access | Same — forwarded-only recordings |
+| Email CLI or MCP tool that can search and read your mailbox | Find the forwarded recordings the API misses, and recover links/passwords for them. This skill uses a Microsoft Graph CLI; any equivalent works. | For forwarded recordings and for discovery mode |
 
 ## The two sources — read this before anything else
 
@@ -43,18 +43,28 @@ A recording reaches you one of two ways, and they do not overlap:
 
 | Source | What it covers | How to reach it |
 |--------|----------------|-----------------|
-| **Owned** — calls you hosted | Anything recorded on your own account | Webex REST API. Returns a recording ID, duration, password, and a **direct transcript download**. No browser. |
-| **Shared** — calls someone else hosted | Someone else's meeting, forwarded or auto-mailed to you | Email only. Requires the browser path — you don't own the recording, so the API cannot see it. |
+| **Owned** — calls you hosted | Anything recorded on your own account | Webex REST API. Returns a recording ID, duration, `playbackUrl`, `password`, and a **direct transcript download**. No browser. |
+| **Shared-and-visible** — someone else hosted, but the API returns it anyway | Most same-site meetings you attended where the host shared the recording with attendees | **Also the Webex REST API.** `hostEmail` is somebody else's; everything else works the same. No browser, no email. |
+| **Shared-by-forward** — someone else hosted and mailed it over | Personal-room recordings, and anything the host sent by hand rather than sharing on the site | Email only, then the browser path. The API genuinely can't see these. |
 
-**Checking one source misses roughly half your calls.** The API will never return a recording
-from someone else's personal room; email will rarely carry a clean record of a call you hosted
-yourself. Discovery mode must always query both.
+⚠️ **The API is not limited to calls you hosted — check it first for everything.** Measured on
+this account 2026-09-21: of 34 recordings the API returned for 2026-06-01 → 2026-09-21, **19 had
+a `hostEmail` other than the user's own.** An earlier version of this file claimed the API "will
+never return a recording from someone else's personal room" and sent every shared recording to
+the browser; that was wrong and it cost browser sessions for recordings that were one `curl`
+away. Filter by `hostEmail` if you want to know who hosted — don't use it to decide where to look.
+
+**Still query both sources.** The API misses the forwarded personal-room case (confirmed: the
+2026-09-16 Vinita Karbhari onboarding call is reachable only through her forwarded mail), and
+email rarely carries a clean record of a call the user hosted. But run the API **first** and let
+email cover the remainder, rather than splitting the work by who hosted.
 
 ## Prerequisites
 
-**For owned recordings:** just the Webex API token described above.
+**For anything the API returns** — owned or shared-and-visible: just the Webex API token above.
 
-**For shared recordings** (and only those), Chrome must be running with remote debugging:
+**For recordings forwarded by hand** (and only those), Chrome must be running with remote
+debugging. Confirm the API really can't see the recording before launching it:
 ```bash
 /Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
   --remote-debugging-port=9222 \
@@ -100,17 +110,24 @@ window and stop.** Silently running 24 hours when 14 days was asked for looks li
 week: the query succeeds, the list is short, and nothing signals that the window was wrong.
 Echo the resolved window in the header of the list you present so it's always checkable.
 
-**a. Owned recordings** — the Webex API:
+**a. The Webex API** — run this first, for owned *and* shared-and-visible recordings:
 ```bash
 TOKEN=$(jq -r '.access_token' ~/projects/webex-agent/.webex_token.json)
 curl -s "https://webexapis.com/v1/recordings?from=${FROM}&to=${TO}&max=50" \
   -H "Authorization: Bearer ${TOKEN}"
 ```
 On **401**, refresh the token exactly as `/webex-search` does — same token file, same client
-credentials — and retry once. Read `topic`, `createTime`, `durationSeconds`, `id`, `password`.
+credentials — and retry once. Read `topic`, `createTime`, `durationSeconds`, `id`,
+`playbackUrl`, and `password`. **Hold on to `playbackUrl` and `password` for every row you
+keep** — both are required in the note (see *Link and password are mandatory*), and going back
+for them later costs another API round-trip per recording.
 
-**b. Shared recordings** — email. The Graph CLI has no date flag, so the filter goes inside the
-KQL query. `received>=` takes a plain `YYYY-MM-DD`:
+A window wider than ~30 days needs chunking — request 2026-06-01 → 2026-09-21 in one call and
+you get a partial answer, not an error. Loop in 30-day chunks and dedupe on `id`.
+
+**b. Shared-by-forward recordings** — email, for whatever the API didn't already return. The
+Graph CLI has no date flag, so the filter goes inside the KQL query. `received>=` takes a plain
+`YYYY-MM-DD`:
 ```bash
 ~/.config/claude-graph/bin/msgraph email search 'webex recording received>=YYYY-MM-DD' --max 25
 ```
@@ -118,8 +135,9 @@ Widen the window by a day here — mail arrives after the call. Also try
 `'"meeting content is available" received>=YYYY-MM-DD'`, which is the subject Webex itself
 sends; the two queries catch different things, so run both and pool the results.
 
-Recording passwords are often sitting in plain sight in the `body_preview` — grab them now
-rather than re-reading the message later.
+Recording passwords are often sitting in plain sight in the `body_preview` — grab the
+**password and the `ldr.php` playback link** now rather than re-reading the message later. Both
+go in the note, so a shared recording you can't produce a link for isn't finished.
 
 **c. Merge and dedupe.** Three passes, in order:
 
@@ -176,6 +194,49 @@ the window was simply empty.
 > exists for this call; the summary below is Webex's, not mine." Never let that phrasing
 > stand in for "I didn't download it."
 
+> ### ⚠️ Hard rule: link and password are mandatory
+>
+> **Every recording note carries a playback link and its password**, in the detail block at
+> the top, for **both** sources — a call the user hosted and a call someone else hosted and
+> mailed over. There is no source for which these are optional.
+>
+> This is the one part of the note that can't be reconstructed from what's on disk. The
+> transcript is saved locally, but `temporaryDirectDownloadLinks` expire within hours, and a
+> note that names a call without a way back to it means re-running discovery — or re-finding
+> the original email — just to watch 30 seconds of it. `playbackUrl` and `password` are
+> durable: they keep working for as long as the recording is retained.
+>
+> Where each comes from:
+>
+> | Source | Link | Password |
+> |--------|------|----------|
+> | **Anything the API returns** (owned *or* shared-and-visible) | `playbackUrl` on the API record (list *or* detail) | `password` on the same record |
+> | **Shared-by-forward** | the `ldr.php` href in the email body | the password in the email's Recording/Topic/Password block |
+>
+> ⚠️ **A recording email carries two different passwords.** The one you want sits beside the
+> topic in the `Recording | Topic | Password` block ("Identity R&D All Hands quarterly
+> -20260723 1540-1 · `MxVpDfW2`"). The other is the **meeting join password** from the original
+> calendar invite quoted further down (`WJgpmysB548`) — it does not open the recording. If the
+> string you grabbed is long or has digits mid-word, you probably took the invite's.
+>
+> ⚠️ **`RCID` is not the API recording ID, and mixing them up is silent.** The browser path
+> gives you an `ldr.php?RCID=<32 hex>`; the API gives a *different* 32-hex `id`. Both look
+> identical in a note. Label the browser one `**RCID:**`, never `**Recording ID:**` — two notes
+> here recorded an RCID under that label, and `GET /v1/recordings/<RCID>` returns **404**, which
+> reads as "recording deleted" when it actually means "wrong identifier."
+>
+> ⚠️ **Don't try to validate a playback link with `curl`.** `ldr.php` resolves the RCID in
+> client-side JS: a valid RCID and a deliberately invalid one return byte-identical HTML (14,986
+> bytes, same `<title>`, both mentioning "password"). Any check built on that page will confirm
+> whatever you hoped. Verify a link by matching the RCID against an API record or the source
+> email instead — or mark it unverified and say so on the line.
+>
+> **If the password is genuinely absent** — some recordings are not password-protected, and
+> the API returns an empty `password` — write `**Password:** none` rather than dropping the
+> line. A missing line is ambiguous: it reads as "nobody captured this" when the truth is
+> "there isn't one." The same goes for the link: if no playback URL exists for a recording,
+> say so on the line.
+
 ### 1. Get the recording — pick the path
 
 **If it came from discovery mode as `[owned]`** — you already have the recording ID. Go
@@ -201,7 +262,7 @@ contains a Webex AI summary; it is not the transcript and does not shorten this 
 **If `$ARGUMENTS` is empty:**
 - Ask: "A time window (`since 24h`) to see what's new, a Webex recording URL, or an email search query?"
 
-### 1a. Owned recording — pull the transcript directly (no browser)
+### 1a. API recording — pull the transcript directly (no browser)
 
 Fetch the detail record. `temporaryDirectDownloadLinks` expires, so download in the same pass:
 ```bash
@@ -209,9 +270,14 @@ TOKEN=$(jq -r '.access_token' ~/projects/webex-agent/.webex_token.json)
 curl -s "https://webexapis.com/v1/recordings/<RECORDING_ID>" -H "Authorization: Bearer ${TOKEN}"
 ```
 
-This gives `topic`, `timeRecorded`, `durationSeconds`, `password`, and
+This gives `topic`, `timeRecorded`, `durationSeconds`, `playbackUrl`, `password`, and
 `temporaryDirectDownloadLinks` with `transcriptDownloadLink`, `audioDownloadLink`, and
 `recordingDownloadLink`.
+
+**`playbackUrl` and `password` are the two you must carry into the note** — not
+`recordingDownloadLink`, which is one of the temporary links and will be dead by the time
+anyone reads the note. `playbackUrl` is the `cisco.webex.com/.../ldr.php?RCID=…` form, the same
+shape a shared recording arrives as by email.
 
 Download the transcript to a real path — not `/tmp`, which gets swept:
 ```bash
@@ -322,6 +388,21 @@ older recording) — scrape the Transcript tab:
 - Then verify: the file exists and is non-trivially sized. A 0-byte or few-hundred-byte file
   from a 45-minute call means the scrape failed — say so rather than saving it.
 
+### 5b. Check the detail block before writing anything
+
+A one-line gate, run **before** you save the note — this is cheaper than a backfill pass across
+every note that already exists:
+
+1. Do you have a playback link? (`playbackUrl`, or the `ldr.php` href from the email.)
+2. Do you have the recording password — the one beside the topic, not the invite's join password?
+3. If the recording came from the API, do you have its `id` for the `**Recording ID:**` line? If
+   it came from the browser, is the 32-hex string labelled `**RCID:**` instead?
+
+If (1) or (2) is missing, get it now while the source is open: re-read the API detail record, or
+re-open the email. If it genuinely can't be recovered, say what you searched on the line itself
+— "searched the API, mail through <date>, and the active Webex spaces" — so the next person
+doesn't repeat the hunt. Do not save a note with the line absent.
+
 ### 6. Assign projects
 
 Before saving, decide which of the user's workboard projects this call is about. Read
@@ -356,7 +437,8 @@ Return the content in this format:
 # Webex Recording: <title>
 **Date**: <extracted from title or URL>
 **Duration**: <if available>
-**Recording URL**: <url>
+**Recording URL**: `<playbackUrl, or the ldr.php link from the email>`
+**Password**: `<password>`  ← or `none` if the recording has none; never omit the line
 
 ## Chapters
 1. [0:00] Chapter title
@@ -404,15 +486,27 @@ metadata:
 
 # Recording — <title>
 
-**Duration:** <N> min · **Recording ID:** `<id>`
+**Duration:** <N> min · **Host:** <host, if known> · **Date:** YYYY-MM-DD
+**Recording URL:** `<playbackUrl for owned, ldr.php link for shared>`
+**Password:** `<password>`
+**Recording ID:** `<id>`   ← owned only; this is what re-fetches the link if it's ever lost
 **Transcript:** `<path to the VTT or TXT on disk, if one was saved>`
 
 <the content from step 7>
 ```
 
+**The detail block above the content is the part to get right** — it's what makes the note
+usable six weeks later. Keep the field order and the exact labels; several notes predate this
+and use `**Playback:**` or fold the password into a parenthetical, which is why the labels are
+spelled out here.
+
 - `description` is what the Hub list shows under the title — it's the line the user reads to
   decide whether to open the call. Lead with the outcomes, not the agenda.
 - Omit the `projects:` key entirely when step 6 found nothing. Don't write an empty list.
+- `**Recording URL:**` and `**Password:**` are **not** optional and do not depend on the source.
+  If either is genuinely missing, write what's true on the line (`none`, or "no playback link —
+  recording deleted") rather than deleting it. Contrast with `**Transcript:**` below, which is a
+  pointer to a local file and so must go when there's no file.
 - Drop the `**Transcript:**` line if no transcript file was saved. The Hub marks the rows that
   have one, so a line pointing at a file that isn't there is a lie about what's on disk.
 - Then add the one-line pointer to `MEMORY.md` under `## Recordings & Meeting Notes`.
@@ -428,7 +522,13 @@ metadata:
   as proof the query ran. An empty window and a broken query look identical otherwise.
 - **`transcriptDownloadLink` absent**: Transcription was off for that call. Offer the browser
   path for the AI summary; don't report an empty transcript as an empty call.
-- **`temporaryDirectDownloadLinks` expired**: Re-fetch the detail record. Never cache these.
+- **`temporaryDirectDownloadLinks` expired**: Re-fetch the detail record. Never cache these —
+  and never put one in a note. `playbackUrl` is the durable link; that's the one the note gets.
+- **No link or password to hand at write time**: Recover it before saving, don't skip it.
+  Owned — re-fetch `https://webexapis.com/v1/recordings/<id>` and read `playbackUrl` and
+  `password`. Shared — re-read the source email by message ID. If the recording ID and the
+  email are both gone, say on the line that the link couldn't be recovered; don't leave the
+  reader to guess whether one exists.
 - **Chrome not running**: Only relevant for shared recordings. **Stop and tell the user to
   launch Chrome** with the debug port command above, then wait. Do not proceed with the
   email's AI summary in place of the transcript, and do not quietly finish the owned
