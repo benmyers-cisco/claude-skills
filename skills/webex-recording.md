@@ -153,13 +153,37 @@ the window was simply empty.
 
 ## Steps
 
+> ### ⚠️ Hard rule: always get the full transcript
+>
+> **Every extraction ends with a full transcript saved to disk** at
+> `~/claude-memory/transcripts/<slug>-YYYYMMDD.vtt`. Owned or shared, API or browser —
+> the transcript is the deliverable. Everything else is commentary on it.
+>
+> **Never substitute a Webex AI summary for a transcript.** Not the summary on the playback
+> page, and *especially* not the summary embedded in a forwarded "here's your recording"
+> email. Those summaries are short, lossy, and written by a model that does not know what
+> this work is about — they routinely drop the numbers, names, commitments, and
+> disagreements that are the entire reason to read a meeting. A note built from a Webex
+> summary looks complete and isn't, which is worse than no note.
+>
+> **A shared recording is not an excuse.** Shared means "browser path," not "summary
+> path." If Chrome isn't on the debug port, that is a blocker to surface, not a reason to
+> downgrade: stop, tell the user the exact launch command, and wait. Extracting three of
+> six and summarizing the rest is a failed run, not a partial success.
+>
+> **The only acceptable transcript-less outcome** is that transcription was genuinely off
+> for that call. Then say so explicitly, per-recording, in the output — "no transcript
+> exists for this call; the summary below is Webex's, not mine." Never let that phrasing
+> stand in for "I didn't download it."
+
 ### 1. Get the recording — pick the path
 
 **If it came from discovery mode as `[owned]`** — you already have the recording ID. Go
 straight to **step 1a**. Skip the browser entirely.
 
 **If it came from discovery mode as `[shared]`** — you have the email. Extract the URL and
-password from it as below, then continue to step 2 (browser).
+password from it as below, then continue to step 2 (browser). The email almost certainly
+contains a Webex AI summary; it is not the transcript and does not shorten this path.
 
 **If `$ARGUMENTS` is a URL:**
 - Use it directly
@@ -253,11 +277,50 @@ If a cookie banner appears, click "Accept" to dismiss it.
 - Click the Summary tab if not already selected
 - Extract: Notes section, Action items section
 
-**c. Transcript** (from the Transcript tab):
+**c. Transcript** — **required, not optional.**
+
+> **Do this first — don't scrape the panel.** When the playback page loads, the player itself
+> fetches the complete transcript as a real WebVTT file from a download servlet. Capture that
+> request and `curl` it; you get the whole thing in one shot, correctly formatted, with speaker
+> names and timestamps, and no virtualized-list problems.
+>
+> 1. After the password is accepted and the player has loaded, list network requests filtered
+>    to `transcript\.txt` (Playwright: `browser_network_requests`; chrome-devtools: the
+>    equivalent network list).
+> 2. You're looking for one `200` to:
+>    `https://nta1wss.webex.com/nbr/MultiThreadDownloadServlet/transcript.txt?siteid=…&ticket=…&recordingViewerInfoToken=…`
+> 3. `curl -sL "<that exact URL>" -o ~/claude-memory/transcripts/<slug>-YYYYMMDD.vtt`
+>
+> The URL is self-authenticating — the `ticket` and `recordingViewerInfoToken` are embedded, so
+> plain `curl` works with no cookies or headers. **It is time-limited: download it in the same
+> pass, and don't save it for later.** Quote the whole URL in single quotes; it contains `&`
+> and percent-encoded `+` and `=`.
+>
+> Verify before trusting it: the file should start with `WEBVTT`, and its **last timestamp
+> should land near the recording's duration**. Speech ending a few minutes early is normal
+> (silence at the end); ending at half the duration means a truncated download.
+>
+> The in-page API paths under `/recordingservice/api/v1/…` do **not** work from the page
+> context — they fail CORS. Don't bother with them.
+
+*Fallback only if no `transcript.txt` request appears* (transcription genuinely off, or an
+older recording) — scrape the Transcript tab:
 - Click the Transcript tab
 - The transcript will be in the snapshot as StaticText elements
+- The panel is virtualized: a single snapshot gives you only what's rendered. **Scroll to the
+  end and keep snapshotting until the last timestamp stops advancing.** A transcript that ends
+  well before the recording's duration is a truncated scrape, not a short meeting — check the
+  last timestamp against `durationSeconds` before you believe it.
 - Parse into structured format: `[timestamp] Speaker: text`
 - Group by speaker turns
+- **Write it to disk** so the note's `**Transcript:**` line has a real target and the next
+  session can re-read it without a browser:
+  ```bash
+  mkdir -p ~/claude-memory/transcripts
+  # save the parsed turns as <slug>-YYYYMMDD.txt (browser path yields text, not VTT)
+  ```
+- Then verify: the file exists and is non-trivially sized. A 0-byte or few-hundred-byte file
+  from a 45-minute call means the scrape failed — say so rather than saving it.
 
 ### 6. Assign projects
 
@@ -366,8 +429,10 @@ metadata:
 - **`transcriptDownloadLink` absent**: Transcription was off for that call. Offer the browser
   path for the AI summary; don't report an empty transcript as an empty call.
 - **`temporaryDirectDownloadLinks` expired**: Re-fetch the detail record. Never cache these.
-- **Chrome not running**: Only relevant for shared recordings. Tell the user to launch Chrome
-  with the debug port command above.
+- **Chrome not running**: Only relevant for shared recordings. **Stop and tell the user to
+  launch Chrome** with the debug port command above, then wait. Do not proceed with the
+  email's AI summary in place of the transcript, and do not quietly finish the owned
+  recordings and call the run done — name every recording still missing its transcript.
 - **MCP not configured**: Tell the user to add `chrome-devtools` to `~/.mcp.json`
 - **Password incorrect**: Show error and ask for correct password
 - **SSO required**: Prompt user to log in manually
@@ -380,8 +445,10 @@ metadata:
 - For recurring recordings (like weekly demos), `since 7d` on a Friday is usually a better
   habit than a cron job — the pick step wants a human.
 - Transcripts can be very large — for the structured output, consider
-  summarizing rather than including the full transcript unless requested
-- The Webex AI summary and chapters are usually good enough for a quick overview;
-  the full transcript is useful for finding specific quotes or details
+  summarizing rather than including the full transcript unless requested.
+  Summarize *from the transcript you downloaded*; that is not the same as
+  summarizing from Webex's summary.
+- The Webex AI summary and chapters are a useful cross-check on your own reading.
+  They are **not** a substitute for the transcript — see the hard rule in Steps.
 - Discovery mode is read-only until the user picks something. Running it to look around costs
   nothing and writes nothing.
